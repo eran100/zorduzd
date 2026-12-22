@@ -90,7 +90,10 @@ public class Plugin : BaseUnityPlugin
             "Afterburner",
             BindingFlags.NonPublic
         );
-        abAmountField = afterburnerType.GetField("afterburnerAmount");
+        abAmountField = afterburnerType.GetField(
+            "afterburnerAmount",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance
+        );
         controlSurfacesField = typeof(Aircraft).GetField("controlSurfaces", priv);
         throttleGaugeAirbrakeField = typeof(ThrottleGauge).GetField("airbrake", priv);
         cmStationsField = typeof(CountermeasureManager).GetField("countermeasureStations", priv);
@@ -170,10 +173,13 @@ public class Plugin : BaseUnityPlugin
         public int shells;
         public List<CountermeasureTelemetry> countermeasures;
 
+        private static readonly StringBuilder messageBuilder = new StringBuilder(4096);
+
         public String IntoMessage()
         {
-            string message = "";
-            void append<T>(string name, T value) => message += $"{name},{value};";
+            StringBuilder message = messageBuilder;
+            message.Clear();
+            void append<T>(string name, T value) => message.Append(name).Append(',').Append(value).Append(';');
             append("aircraft_name", aircraftName.Replace(",", "_"));
             append("name", name.Replace(",", "_"));
             append("unit_name", unitName.Replace(",", "_"));
@@ -340,7 +346,7 @@ public class Plugin : BaseUnityPlugin
             // hundreds of rounds fired at once (phantom gun shake).
             append("cannon_shells", totalGunShells);
 
-            return message;
+            return message.ToString();
         }
     }
 
@@ -364,6 +370,8 @@ public class Plugin : BaseUnityPlugin
         public string name;
         public int ammo;
     }
+
+    private float nextThrottleGaugeSearch;
 
     private void FixedUpdate()
     {
@@ -543,8 +551,9 @@ public class Plugin : BaseUnityPlugin
 
         // Speedbrake: mirror the HUD logic from ThrottleGauge
         // "AIRBRAKE" shows when the gauge has airbrake=true and throttle==0
-        if (cachedThrottleGauge == null)
+        if (cachedThrottleGauge == null && Time.unscaledTime >= nextThrottleGaugeSearch)
         {
+            nextThrottleGaugeSearch = Time.unscaledTime + 2f;
             cachedThrottleGauge = FindObjectOfType<ThrottleGauge>();
             // TODO: should we check that cachedThrottleGauge.aircraft is our aircraft?
             cachedHasAirbrake =
@@ -683,6 +692,8 @@ public class Plugin : BaseUnityPlugin
         Logger.LogInfo($"Rotor telemetry unavailable: {reason}");
     }
 
+    private byte[] sendBuffer = new byte[8192];
+
     private void SendTelemetryOverTcp()
     {
         if (socket == null)
@@ -703,8 +714,14 @@ public class Plugin : BaseUnityPlugin
         try
         {
             NetworkStream stream = theClient.GetStream();
-            byte[] data = Encoding.UTF8.GetBytes(telemetryData.IntoMessage() + "\n");
-            stream.Write(data, 0, data.Length);
+            string text = telemetryData.IntoMessage() + "\n";
+            int size = Encoding.UTF8.GetMaxByteCount(text.Length);
+            if (sendBuffer.Length < size)
+            {
+                sendBuffer = new byte[size * 2];
+            }
+            int count = Encoding.UTF8.GetBytes(text, 0, text.Length, sendBuffer, 0);
+            stream.Write(sendBuffer, 0, count);
         }
         catch (System.Exception ex)
         {
