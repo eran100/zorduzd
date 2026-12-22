@@ -211,13 +211,13 @@ pub struct MozaFFBData {
 
     /// Main rotor RPM (absolute), 0.0 for fixed-wing aircraft or if unavailable.
     /// Range: 0.0 and up.
-    /// Source: zorduzd reflection on Transmission.outputInterfaces[0] (IPowerOutput),
+    /// Source: zorduzd, from the aircraft's first RotorShaft,
     /// NO-specific, no DCS Export.lua equivalent.
     pub helicopter_rotor_rpm: f32,
 
     /// Main rotor RPM as a percentage of nominal (governed) speed, 100.0 = nominal.
     /// Range: 0.0 and up, 0.0 for fixed-wing aircraft or if unavailable.
-    /// Source: zorduzd reflection on Transmission.outputInterfaces[0] (IPowerOutput),
+    /// Source: zorduzd, from the aircraft's first RotorShaft,
     /// NO-specific, no DCS Export.lua equivalent.
     pub helicopter_rotor_rpm_ratio: f32,
 

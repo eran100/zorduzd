@@ -46,15 +46,17 @@ public class Plugin : BaseUnityPlugin
     private bool cachedHasAirbrake;
     private ThrottleGauge cachedThrottleGauge;
 
-    // Rotor telemetry (helicopters only). The outputInterfaces field is known on Transmission
-    // at compile time, but its element type only implements IPowerOutput, so the
-    // angularSpeed/angularSpeedNominal FieldInfos must be resolved from the concrete runtime
-    // type the first time we successfully reach an element.
-    private static FieldInfo transmissionOutputInterfacesField;
-    private static FieldInfo rotorAngularSpeedField;
-    private static FieldInfo rotorAngularSpeedNominalField;
-    private Transmission cachedTransmission;
+    // Rotor telemetry (helicopters only), read from the aircraft's first RotorShaft.
+    // Transmission.outputInterfaces is not usable for this: rotors add themselves to it and
+    // Transmission.FixedUpdate clears it again on every tick, so whether it is empty here
+    // depends on script execution order.
+    private Aircraft rotorAircraft;
+    private RotorShaft cachedRotorShaft;
     private bool rotorLookupWarned;
+
+    // Telemetry gate: logs once per change instead of once per physics tick.
+    private string lastGateReason;
+    private Type lastPilotStateType;
 
     // Configurations
     // private ConfigEntry<string> configIp;
@@ -103,7 +105,6 @@ public class Plugin : BaseUnityPlugin
         );
         cmStationAmmoField = cmStationType.GetField("ammo");
         cmStationDisplayNameField = cmStationType.GetField("displayName");
-        transmissionOutputInterfacesField = typeof(Transmission).GetField("outputInterfaces", priv);
     }
 
     private void StartTcpListener()
@@ -137,8 +138,8 @@ public class Plugin : BaseUnityPlugin
         public float speedOfSound;
         public Vector3 windVelocity;
         public List<EngineTelemetry> engines;
-        public float rotorAngularSpeed;
-        public float rotorAngularSpeedNominal;
+        public float rotorRpm;
+        public float rotorRpmRatio;
         public List<CanopyTelemetry> canopies;
         public LandingGear.GearState gearState;
 
@@ -255,12 +256,6 @@ public class Plugin : BaseUnityPlugin
                 }
             }
 
-            float rotorRpm = rotorAngularSpeedNominal > 0f
-                ? rotorAngularSpeed * 60f / (2f * Mathf.PI)
-                : 0f;
-            float rotorRpmRatio = rotorAngularSpeedNominal > 0f
-                ? (rotorAngularSpeed / rotorAngularSpeedNominal) * 100f
-                : 0f;
             append("helicopter_rotor_rpm", rotorRpm);
             append("helicopter_rotor_rpm_ratio", rotorRpmRatio);
 
@@ -378,40 +373,32 @@ public class Plugin : BaseUnityPlugin
         tickCount++;
         if (!MissionManager.IsRunning)
         {
+            SetGate(GateNoMission, null);
             return;
         }
         Aircraft aircraft;
         GameManager.GetLocalAircraft(out aircraft);
         if (aircraft == null)
         {
-            // Logger.LogError("Could not retrive the local aircraft");
-            return;
-        }
-        if (aircraft.pilots.Length == 0)
-        {
-            Logger.LogError("Could not retrive the local pilot");
-            return;
-        }
-        if (aircraft.pilots[0].currentState is PilotPlayerState == false)
-        {
-            Logger.LogError("Could not retrive the pilot player state");
+            SetGate(GateNoAircraft, null);
             return;
         }
 
-        Pilot pilot = aircraft.pilots[0];
-        PilotPlayerState playerState = (PilotPlayerState)pilot.currentState;
-        // Logger.LogWarning($"Pilot: {pilot}");
-        if (pilot.dead || pilot.ejected)
+        // The game gives the player's controls to pilots[0] only, in multi-seat aircraft too.
+        // After death or ejection the wreck can stay the local aircraft until respawn (death also
+        // sets currentState to null), so this is a normal state: log it once, not on every tick.
+        Pilot pilot = aircraft.pilots != null && aircraft.pilots.Length > 0 ? aircraft.pilots[0] : null;
+        if (pilot == null)
         {
-            for (int index = 0; index < aircraft.pilots.Length; index += 1)
-            {
-                Pilot p = aircraft.pilots[index];
-                Logger.LogError(
-                    $"Could not find the right pilot! playerController: @{index} {p.playerControlled}, {p.dead}, {p.ejected}"
-                );
-            }
+            SetGate(GateNoPilot, aircraft);
             return;
         }
+        if (pilot.dead || pilot.ejected)
+        {
+            SetGate(GatePilotGone, aircraft);
+            return;
+        }
+        SetGate(GateActive, aircraft);
 
         telemetryData.aircraftName = aircraft.GetAircraftParameters().aircraftName;
         telemetryData.name = aircraft.name;
@@ -632,64 +619,110 @@ public class Plugin : BaseUnityPlugin
         SendTelemetryOverTcp();
     }
 
-    private void PopulateRotorTelemetry(Aircraft aircraft)
+    // Gate reasons (compared by reference; logged only when they change).
+    private const string GateNoMission = "no mission running";
+    private const string GateNoAircraft = "no local aircraft";
+    private const string GateNoPilot = "local aircraft has no pilot";
+    private const string GatePilotGone = "pilot is dead or ejected";
+    private const string GateActive = "active";
+
+    private void SetGate(string reason, Aircraft aircraft)
     {
-        telemetryData.rotorAngularSpeed = 0f;
-        telemetryData.rotorAngularSpeedNominal = 0f;
-
-        if (cachedTransmission == null)
+        Type stateType = null;
+        Pilot pilot = null;
+        if (aircraft != null && aircraft.pilots != null && aircraft.pilots.Length > 0)
         {
-            cachedTransmission = aircraft.GetComponentInChildren<Transmission>(true);
+            pilot = aircraft.pilots[0];
+            stateType = pilot != null && pilot.currentState != null ? pilot.currentState.GetType() : null;
         }
-        if (cachedTransmission == null)
+
+        bool reasonChanged = !ReferenceEquals(reason, lastGateReason);
+        bool stateChanged = aircraft != null && stateType != lastPilotStateType;
+        if (!reasonChanged && !stateChanged)
         {
-            WarnRotorLookupFailedOnce("no Transmission component found on aircraft");
+            return;
+        }
+        string previous = lastGateReason;
+        lastGateReason = reason;
+        lastPilotStateType = stateType;
+
+        // Not worth a line: the normal idle states outside a flight.
+        if (previous == null && (reason == GateNoMission || reason == GateNoAircraft))
+        {
             return;
         }
 
-        object outputInterfacesObj = transmissionOutputInterfacesField?.GetValue(cachedTransmission);
-        if (outputInterfacesObj is not System.Collections.IList outputInterfaces || outputInterfaces.Count == 0)
+        string stateName = stateType != null ? stateType.Name : "none";
+        if (aircraft == null)
         {
-            WarnRotorLookupFailedOnce("Transmission.outputInterfaces is empty or missing");
-            return;
+            Logger.LogInfo($"Telemetry paused: {reason}");
         }
-
-        object rotorOutput = outputInterfaces[0];
-        if (rotorOutput == null)
+        else if (reason == GateActive)
         {
-            WarnRotorLookupFailedOnce("Transmission.outputInterfaces[0] is null");
-            return;
+            Logger.LogInfo(
+                $"Telemetry active: {SafeAircraftName(aircraft)}, {aircraft.pilots.Length} seat(s), pilot state {stateName}"
+            );
         }
-
-        if (rotorAngularSpeedField == null || rotorAngularSpeedNominalField == null)
+        else
         {
-            Type rotorType = rotorOutput.GetType();
-            const BindingFlags anyInstance =
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            rotorAngularSpeedField = rotorType.GetField("angularSpeed", anyInstance);
-            rotorAngularSpeedNominalField = rotorType.GetField("angularSpeedNominal", anyInstance);
-            if (rotorAngularSpeedField == null || rotorAngularSpeedNominalField == null)
-            {
-                WarnRotorLookupFailedOnce(
-                    $"angularSpeed/angularSpeedNominal not found on {rotorType.FullName}"
-                );
-                return;
-            }
+            Logger.LogInfo(
+                $"Telemetry paused: {reason} ({SafeAircraftName(aircraft)}, pilot state {stateName}"
+                    + (pilot != null ? $", dead {pilot.dead}, ejected {pilot.ejected})" : ")")
+            );
         }
-
-        telemetryData.rotorAngularSpeed = (float)rotorAngularSpeedField.GetValue(rotorOutput);
-        telemetryData.rotorAngularSpeedNominal = (float)
-            rotorAngularSpeedNominalField.GetValue(rotorOutput);
     }
 
-    private void WarnRotorLookupFailedOnce(string reason)
+    private static string SafeAircraftName(Aircraft aircraft)
     {
-        if (rotorLookupWarned)
+        try
         {
-            return;
+            return aircraft.GetAircraftParameters().aircraftName;
         }
-        rotorLookupWarned = true;
-        Logger.LogInfo($"Rotor telemetry unavailable: {reason}");
+        catch
+        {
+            return aircraft.name;
+        }
+    }
+
+    private void PopulateRotorTelemetry(Aircraft aircraft)
+    {
+        telemetryData.rotorRpm = 0f;
+        telemetryData.rotorRpmRatio = 0f;
+
+        // Re-find the rotor whenever the local aircraft changes: an old wreck can stay alive,
+        // so a cached component may belong to the previous aircraft.
+        if (!ReferenceEquals(rotorAircraft, aircraft) || cachedRotorShaft == null)
+        {
+            bool newAircraft = !ReferenceEquals(rotorAircraft, aircraft);
+            rotorAircraft = aircraft;
+            cachedRotorShaft = aircraft.GetComponentInChildren<RotorShaft>(true);
+            if (newAircraft)
+            {
+                rotorLookupWarned = false;
+            }
+        }
+        if (cachedRotorShaft == null)
+        {
+            return; // fixed-wing aircraft
+        }
+
+        try
+        {
+            telemetryData.rotorRpm = cachedRotorShaft.GetRPM();
+            telemetryData.rotorRpmRatio = cachedRotorShaft.GetRPMRatio() * 100f;
+        }
+        catch (Exception ex)
+        {
+            if (!rotorLookupWarned)
+            {
+                rotorLookupWarned = true;
+                Logger.LogInfo($"Rotor telemetry unavailable: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        if (float.IsNaN(telemetryData.rotorRpmRatio) || float.IsInfinity(telemetryData.rotorRpmRatio))
+        {
+            telemetryData.rotorRpmRatio = 0f;
+        }
     }
 
     private byte[] sendBuffer = new byte[8192];
