@@ -12,6 +12,7 @@ use crate::UiTunnable;
 /// - **Telemetry Units Reference**: Units (m/s, Radians, Gs) are confirmed via the VPforce documentation.
 ///   Docs: [VPforce TelemFFB Documentation](https://docs.vpforce.eu/rhino/the-vpforce-telemffb-application/#understanding-native-dcs-ffb-telemffb-and-vpforce-configurator)
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(non_snake_case)] // `wheelbrakesPos` must match the key name MOZA.lua uses
 pub struct MozaFFBData {
     /// Type name of the aircraft as forwarded to Moza Cockpit (e.g., "A-10C_2", "NO_CI22_Cricket").
     /// Set from raw telemetry in `parse()`, then overwritten by the aircraft_mapping in the worker.
@@ -219,6 +220,11 @@ pub struct MozaFFBData {
     /// Source: zorduzd reflection on Transmission.outputInterfaces[0] (IPowerOutput),
     /// NO-specific, no DCS Export.lua equivalent.
     pub helicopter_rotor_rpm_ratio: f32,
+
+    /// Wheel brake position.
+    /// Range: 0.0 (released) to 1.0 (full).
+    /// Source: `LoGetMechInfo().wheelbrakes.value` (key name as in MOZA.lua).
+    pub wheelbrakesPos: f32,
 }
 impl Default for MozaFFBData {
     fn default() -> Self {
@@ -269,6 +275,7 @@ impl Default for MozaFFBData {
             light_gear_indicator: 0.0,
             helicopter_rotor_rpm: 0.0,
             helicopter_rotor_rpm_ratio: 0.0,
+            wheelbrakesPos: 0.0,
         }
     }
 }
@@ -337,6 +344,7 @@ impl MozaFFBData {
                 "helicopter_rotor_rpm_ratio" => {
                     data.helicopter_rotor_rpm_ratio = value.parse().unwrap_or(0.0)
                 }
+                "wheelbrakesPos" => data.wheelbrakesPos = value.parse().unwrap_or(0.0),
                 _ => {} // Ignore unknown fields
             }
         }
@@ -390,6 +398,7 @@ impl MozaFFBData {
             light_gear_indicator,
             helicopter_rotor_rpm,
             helicopter_rotor_rpm_ratio,
+            wheelbrakesPos: wheelbrakes_pos,
             raw_aircraft_name: _,
         } = self;
         ui.spacing_mut().slider_width = 50.0;
@@ -408,6 +417,10 @@ impl MozaFFBData {
                 .range(0.0..=100.0)
                 .suffix("%"),
         );
+        ui.end_row();
+
+        ui.label("Wheel brakes");
+        ui.add(egui::Slider::new(wheelbrakes_pos, 0.0..=1.0).show_value(true));
         ui.end_row();
 
         ui.label("Rotor RPM (Abs/Ratio%)");
@@ -619,5 +632,6 @@ impl std::fmt::Display for MozaFFBData {
         light_gear_indicator,
         helicopter_rotor_rpm,
         helicopter_rotor_rpm_ratio,
+        wheelbrakesPos,
     }
 }

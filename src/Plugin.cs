@@ -24,6 +24,7 @@ public class Plugin : BaseUnityPlugin
 {
     internal static new ManualLogSource Logger;
     internal long tickCount = 0;
+    private const float MinAirspeedForAoa = 15f; // m/s
     internal TcpListener socket;
     internal TcpClient theClient;
 
@@ -154,6 +155,15 @@ public class Plugin : BaseUnityPlugin
         public float roll;
         public float yaw;
         public float brake;
+
+        // DCS-compatible values (see MOZA.lua): attitude in radians, body rates in rad/s,
+        // altitude above sea level, total gun rounds regardless of the selected station.
+        public float attitudeHeading;
+        public float attitudePitch;
+        public float attitudeBank;
+        public Vector3 bodyRatesRad;
+        public float altitudeMsl;
+        public int totalGunShells;
         public float speedbrake;
 
         public string weapon_name;
@@ -168,10 +178,13 @@ public class Plugin : BaseUnityPlugin
             append("name", name.Replace(",", "_"));
             append("unit_name", unitName.Replace(",", "_"));
             append("acc_x", accel.x);
-            append("acc_y", accel.y);
+            // DCS sends load factor including gravity (1.0 at rest); NO's accel excludes it.
+            append("acc_y", gForce);
+            append("acc_y_raw", accel.y);
             append("acc_z", accel.z);
             append("g_force", gForce);
-            append("h_above_sea_level", altitude);
+            append("h_above_sea_level", altitudeMsl);
+            append("h_above_ground_level", altitude);
             append("wind_x", windVelocity.x);
             append("wind_y", windVelocity.y);
             append("wind_z", windVelocity.z);
@@ -267,10 +280,8 @@ public class Plugin : BaseUnityPlugin
                     {
                         append("flare", countermeasures[i].ammo);
                     }
-                    else if (countermeasures[i].name == "Radar Jammer")
-                    {
-                        append("chaff", countermeasures[i].ammo);
-                    }
+                    // "Radar Jammer" is jammer energy, not chaff: sending it as chaff made MOZA
+                    // fire countermeasure effects while jamming, so it is no longer mapped.
                 }
             }
 
@@ -284,15 +295,20 @@ public class Plugin : BaseUnityPlugin
             append("vector_velocity_x", velocity.x);
             append("vector_velocity_y", velocity.y);
             append("vector_velocity_z", velocity.z);
-            append("euler_vx", angularVelocity.x);
-            append("euler_vy", angularVelocity.y);
-            append("euler_vz", angularVelocity.z);
+            // DCS LoGetAngularVelocity: body rates in rad/s (x = roll, y = yaw, z = pitch).
+            append("euler_vx", bodyRatesRad.x);
+            append("euler_vy", bodyRatesRad.y);
+            append("euler_vz", bodyRatesRad.z);
             append("vertical_velocity_speed", velocity.y);
 
-            append("pitch", pitch);
-            append("bank", roll);
-            append("yaw", yaw);
-            append("brake", brake);
+            // DCS LoGetSelfData: attitude in radians (previously the stick inputs were sent here).
+            append("heading", attitudeHeading);
+            append("pitch", attitudePitch);
+            append("bank", attitudeBank);
+            append("input_pitch", pitch);
+            append("input_roll", roll);
+            append("input_yaw", yaw);
+            append("wheelbrakesPos", brake);
             append("speedbrake_value", speedbrake);
 
             append("gear_state", gearState);
@@ -320,7 +336,9 @@ public class Plugin : BaseUnityPlugin
             append("left_gear", gear_value);
             append("right_gear", gear_value);
             append("weapon", weapon_name);
-            append("cannon_shells", shells);
+            // DCS: total gun rounds. Using only the selected station made a weapon switch look like
+            // hundreds of rounds fired at once (phantom gun shake).
+            append("cannon_shells", totalGunShells);
 
             return message;
         }
@@ -488,6 +506,19 @@ public class Plugin : BaseUnityPlugin
         telemetryData.velocity = aircraft.rb.velocity;
         telemetryData.angularVelocity = aircraft.rb.angularVelocity * Mathf.Rad2Deg;
 
+        // Body rates in rad/s, DCS axes (x forward / roll, y up / yaw, z right / pitch).
+        // Unity local axes are x right, y up, z forward.
+        Vector3 localRates = aircraft.transform.InverseTransformDirection(aircraft.rb.angularVelocity);
+        telemetryData.bodyRatesRad = new Vector3(localRates.z, localRates.y, localRates.x);
+
+        // Attitude in radians, like DCS LoGetSelfData (pitch nose-up +, bank right-wing-down +, heading 0..2pi).
+        Vector3 fwd = aircraft.transform.forward;
+        telemetryData.attitudePitch = Mathf.Asin(Mathf.Clamp(fwd.y, -1f, 1f));
+        telemetryData.attitudeBank = Mathf.Atan2(-aircraft.transform.right.y, aircraft.transform.up.y);
+        float heading = Mathf.Atan2(fwd.x, fwd.z);
+        telemetryData.attitudeHeading = heading < 0f ? heading + 2f * Mathf.PI : heading;
+        telemetryData.altitudeMsl = aircraft.transform.GlobalPosition().y;
+
         Vector3 localAirVelocity = aircraft.cockpit.transform.InverseTransformDirection(
             aircraft.rb.velocity - aircraft.GetWindVelocity()
         );
@@ -497,6 +528,13 @@ public class Plugin : BaseUnityPlugin
 
         telemetryData.aoa = Mathf.Atan2(-localAirVelocity.y, localAirVelocity.z) * Mathf.Rad2Deg;
         telemetryData.aos = Mathf.Atan2(localAirVelocity.x, localAirVelocity.z) * Mathf.Rad2Deg;
+        // AoA/AoS are meaningless at very low airspeed (taxiing, hovering) and swing through +-180 deg,
+        // which can trigger stall buffet on the ground. DCS reports ~0 there.
+        if (telemetryData.tas < MinAirspeedForAoa)
+        {
+            telemetryData.aoa = 0f;
+            telemetryData.aos = 0f;
+        }
 
         telemetryData.pitch = aircraft.GetInputs().pitch;
         telemetryData.roll = aircraft.GetInputs().roll;
@@ -515,7 +553,7 @@ public class Plugin : BaseUnityPlugin
         }
         telemetryData.speedbrake =
             cachedHasAirbrake && aircraft.GetInputs().throttle == 0f ? 1f : 0f;
-        Logger.LogInfo($"Found {aircraft.GetInputs().throttle} and {cachedHasAirbrake}");
+        // (removed per-tick LogInfo: it wrote ~50 lines/s to LogOutput.log)
 
         // Countermeasures
         if (telemetryData.countermeasures == null)
@@ -552,6 +590,16 @@ public class Plugin : BaseUnityPlugin
         {
             telemetryData.shells = 0;
         }
+
+        int totalGunShells = 0;
+        foreach (WeaponStation station in aircraft.weaponStations)
+        {
+            if (station.WeaponInfo != null && station.WeaponInfo.gun)
+            {
+                totalGunShells += station.Ammo;
+            }
+        }
+        telemetryData.totalGunShells = totalGunShells;
 
         var ammoByWeaponName = new Dictionary<string, int>();
         foreach (WeaponStation station in aircraft.weaponStations)
