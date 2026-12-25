@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -17,7 +18,7 @@ public static class MyPluginInfo
     // Eran's build. Only the display name differs, so the BepInEx log shows "zorduzd-eran". The GUID stays
     // "zorduzd" (same plugin and config file), and the version must stay numeric or BepInEx skips the plugin.
     public const string PLUGIN_NAME = "zorduzd-eran";
-    public const string PLUGIN_VERSION = "0.4.4";
+    public const string PLUGIN_VERSION = "0.4.5";
 }
 
 [BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
@@ -55,6 +56,10 @@ public class Plugin : BaseUnityPlugin
     private Aircraft rotorAircraft;
     private RotorShaft cachedRotorShaft;
     private bool rotorLookupWarned;
+
+    // Identifier sent to DCS.exe, worked out once per aircraft (see TelemetryAircraftName).
+    private Aircraft identifiedAircraft;
+    private string identifiedName;
 
     // Telemetry gate: logs once per change instead of once per physics tick.
     private string lastGateReason;
@@ -674,19 +679,41 @@ public class Plugin : BaseUnityPlugin
         }
     }
 
-    // 0.4.4: some mods reuse another aircraft's aircraftName, so MOZA would load the wrong preset.
-    // The FS-85C Bullshark 1.2.0 (jsonKey "F85C") reports "FS-12 Revoker"; send its own name instead.
-    private static string TelemetryAircraftName(Aircraft aircraft)
+    // 0.4.5: send the aircraft's unique jsonKey if zorduzd.cfg has a line for it, otherwise aircraftName as
+    // before. The config is read again for each new aircraft; any problem with it means "use the name".
+    private string TelemetryAircraftName(Aircraft aircraft)
     {
-        UnitDefinition definition = aircraft.definition;
-        if (definition != null && definition.jsonKey == "F85C")
+        if (ReferenceEquals(aircraft, identifiedAircraft))
         {
-            return "FS-85C Bullshark";
+            return identifiedName;
         }
-        return aircraft.GetAircraftParameters().aircraftName;
+        string name = aircraft.GetAircraftParameters().aircraftName;
+        UnitDefinition definition = aircraft.definition;
+        string jsonKey = definition != null ? definition.jsonKey : null;
+        string chosen = name;
+        try
+        {
+            string config = AircraftKeyMap.FindConfig(Path.GetDirectoryName(Info.Location));
+            if (config == null)
+            {
+                Logger.LogWarning("zorduzd.cfg not found next to DCS.exe, sending aircraft names");
+            }
+            else
+            {
+                chosen = AircraftKeyMap.Choose(jsonKey, name, AircraftKeyMap.ParseKeys(File.ReadLines(config)));
+            }
+        }
+        catch (Exception e)
+        {
+            Logger.LogWarning($"Could not read zorduzd.cfg, sending the aircraft name: {e.Message}");
+        }
+        Logger.LogInfo($"Aircraft key \"{jsonKey}\", name \"{name}\": sending \"{chosen}\"");
+        identifiedAircraft = aircraft;
+        identifiedName = chosen;
+        return chosen;
     }
 
-    private static string SafeAircraftName(Aircraft aircraft)
+    private string SafeAircraftName(Aircraft aircraft)
     {
         try
         {

@@ -7,3 +7,5 @@ ext/
 # build output of eran-build
 eran-build/bin/
 eran-build/obj/
+eran-build/test/bin/
+eran-build/test/obj/
