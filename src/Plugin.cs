@@ -14,8 +14,10 @@ namespace ZorDuzd;
 public static class MyPluginInfo
 {
     public const string PLUGIN_GUID = "zorduzd";
-    public const string PLUGIN_NAME = "zorduzd";
-    public const string PLUGIN_VERSION = "0.4.0";
+    // Eran's build. Only the display name differs, so the BepInEx log shows "zorduzd-eran". The GUID stays
+    // "zorduzd" (same plugin and config file), and the version must stay numeric or BepInEx skips the plugin.
+    public const string PLUGIN_NAME = "zorduzd-eran";
+    public const string PLUGIN_VERSION = "0.4.4";
 }
 
 [BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
@@ -70,7 +72,7 @@ public class Plugin : BaseUnityPlugin
     {
         // Plugin startup logic
         Logger = base.Logger;
-        Logger.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
+        Logger.LogInfo($"Plugin {MyPluginInfo.PLUGIN_NAME} {MyPluginInfo.PLUGIN_VERSION} is loaded!");
 
         Logger.LogInfo("Loading Configurations");
         // configIp = Config.Bind("Networking", "ip", IPAddress.Loopback.ToString(), "IP address to listen on");
@@ -400,7 +402,7 @@ public class Plugin : BaseUnityPlugin
         }
         SetGate(GateActive, aircraft);
 
-        telemetryData.aircraftName = aircraft.GetAircraftParameters().aircraftName;
+        telemetryData.aircraftName = TelemetryAircraftName(aircraft);
         telemetryData.name = aircraft.name;
         telemetryData.unitName = aircraft.unitName;
         telemetryData.accel = aircraft.accel;
@@ -672,11 +674,23 @@ public class Plugin : BaseUnityPlugin
         }
     }
 
+    // 0.4.4: some mods reuse another aircraft's aircraftName, so MOZA would load the wrong preset.
+    // The FS-85C Bullshark 1.2.0 (jsonKey "F85C") reports "FS-12 Revoker"; send its own name instead.
+    private static string TelemetryAircraftName(Aircraft aircraft)
+    {
+        UnitDefinition definition = aircraft.definition;
+        if (definition != null && definition.jsonKey == "F85C")
+        {
+            return "FS-85C Bullshark";
+        }
+        return aircraft.GetAircraftParameters().aircraftName;
+    }
+
     private static string SafeAircraftName(Aircraft aircraft)
     {
         try
         {
-            return aircraft.GetAircraftParameters().aircraftName;
+            return TelemetryAircraftName(aircraft);
         }
         catch
         {
