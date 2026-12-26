@@ -14,8 +14,8 @@ namespace ZorDuzd;
 public static class MyPluginInfo
 {
     public const string PLUGIN_GUID = "zorduzd";
-    public const string PLUGIN_NAME = "zorduzd";
-    public const string PLUGIN_VERSION = "0.4.0";
+    public const string PLUGIN_NAME = "zorduzd-eran";
+    public const string PLUGIN_VERSION = "0.4.3.1";
 }
 
 [BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
@@ -43,6 +43,7 @@ public class Plugin : BaseUnityPlugin
     private static FieldInfo cmStationDisplayNameField;
     private static FieldInfo controlSurfacesField;
     private static FieldInfo throttleGaugeAirbrakeField;
+    private static FieldInfo throttleGaugeAircraftField;
     private bool cachedHasAirbrake;
     private ThrottleGauge cachedThrottleGauge;
 
@@ -98,6 +99,11 @@ public class Plugin : BaseUnityPlugin
         );
         controlSurfacesField = typeof(Aircraft).GetField("controlSurfaces", priv);
         throttleGaugeAirbrakeField = typeof(ThrottleGauge).GetField("airbrake", priv);
+        throttleGaugeAircraftField = typeof(ThrottleGauge).GetField("aircraft", priv);
+        if (throttleGaugeAirbrakeField == null || throttleGaugeAircraftField == null)
+        {
+            Logger.LogWarning("Speedbrake telemetry off: this game version has a different ThrottleGauge");
+        }
         cmStationsField = typeof(CountermeasureManager).GetField("countermeasureStations", priv);
         Type cmStationType = typeof(CountermeasureManager).GetNestedType(
             "CountermeasureStation",
@@ -367,6 +373,26 @@ public class Plugin : BaseUnityPlugin
     }
 
     private float nextThrottleGaugeSearch;
+    private Aircraft throttleGaugeAircraft;
+
+    private void FindThrottleGauge(Aircraft aircraft)
+    {
+        cachedHasAirbrake = false;
+        if (throttleGaugeAirbrakeField == null || throttleGaugeAircraftField == null)
+        {
+            return;
+        }
+        foreach (ThrottleGauge gauge in FindObjectsOfType<ThrottleGauge>(true))
+        {
+            if (ReferenceEquals(throttleGaugeAircraftField.GetValue(gauge), aircraft))
+            {
+                cachedThrottleGauge = gauge;
+                cachedHasAirbrake = (bool)throttleGaugeAirbrakeField.GetValue(gauge);
+                Logger.LogInfo($"Speedbrake telemetry: {SafeAircraftName(aircraft)} has airbrake: {cachedHasAirbrake}");
+                return;
+            }
+        }
+    }
 
     private void FixedUpdate()
     {
@@ -538,14 +564,19 @@ public class Plugin : BaseUnityPlugin
 
         // Speedbrake: mirror the HUD logic from ThrottleGauge
         // "AIRBRAKE" shows when the gauge has airbrake=true and throttle==0
+        // The game's 3D HUD (its default) deactivates this 2D gauge, so the search has to include
+        // inactive objects. It also has to be our aircraft's gauge, not one left from the last aircraft.
+        if (!ReferenceEquals(throttleGaugeAircraft, aircraft))
+        {
+            throttleGaugeAircraft = aircraft;
+            cachedThrottleGauge = null;
+            cachedHasAirbrake = false;
+            nextThrottleGaugeSearch = 0f;
+        }
         if (cachedThrottleGauge == null && Time.unscaledTime >= nextThrottleGaugeSearch)
         {
             nextThrottleGaugeSearch = Time.unscaledTime + 2f;
-            cachedThrottleGauge = FindObjectOfType<ThrottleGauge>();
-            // TODO: should we check that cachedThrottleGauge.aircraft is our aircraft?
-            cachedHasAirbrake =
-                cachedThrottleGauge != null
-                && (bool)throttleGaugeAirbrakeField.GetValue(cachedThrottleGauge);
+            FindThrottleGauge(aircraft);
         }
         telemetryData.speedbrake =
             cachedHasAirbrake && aircraft.GetInputs().throttle == 0f ? 1f : 0f;
